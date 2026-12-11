@@ -522,9 +522,127 @@ module.exports = async function runFormChecks(loadTs, forms, options = {}) {
 		await act(async () => Simulate.submit(document.querySelector('form')));
 		assert.equal(state.mutations.length, writesBeforeStorageFailure);
 		assert.equal(document.querySelector('button[type=submit]').disabled, true);
+		assert.equal(document.querySelector('[role=alert]').textContent, resources.en.common['Trainer program form']['Create storage failed']);
+		assert.equal(forms.readProgramCreateEnvelope(trainer._id), null);
 		dom.window.Storage.prototype.setItem = setItem;
 		await act(async () => newCreate().click());
 		pass('unrecoverable storage failure prevents Create dispatch until deliberate restart');
+
+		const browserCrypto = dom.window.crypto;
+		const nativeUUID = browserCrypto.randomUUID;
+		for (const [fill, expected] of [
+			[0, '00000000-0000-4000-8000-000000000000'],
+			[255, 'ffffffff-ffff-4fff-bfff-ffffffffffff'],
+		]) {
+			browserCrypto.randomUUID = undefined;
+			browserCrypto.getRandomValues = (bytes) => bytes.fill(fill);
+			assert.equal(forms.createProgramRequestId(), expected);
+		}
+		browserCrypto.randomUUID = nativeUUID;
+		delete browserCrypto.getRandomValues;
+		pass('fallback masks both zero/all-one entropy to exact RFC 4122 UUID-v4 version and variant bits');
+		const uuidV4 = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
+		for (const mode of ['native', 'http-fallback']) {
+			if (newCreate()) await act(async () => newCreate().click());
+			assertFreshCreate();
+			let fallbackCalls = 0;
+			browserCrypto.randomUUID = mode === 'native' ? nativeUUID : undefined;
+			browserCrypto.getRandomValues = (bytes) => {
+				assert.equal(mode, 'http-fallback', 'native randomUUID must take priority');
+				fallbackCalls++;
+				return require('node:crypto').webcrypto.getRandomValues(bytes);
+			};
+			const firstUpload = state.uploads.length + 1;
+			await fillCreate();
+			await chooseFile('ordered.png', 'image/png', 2);
+			const expectedImages = [
+				`uploads/program/new-${firstUpload}-0.png`,
+				`uploads/program/new-${firstUpload + 1}-0.png`,
+				`uploads/program/new-${firstUpload + 1}-1.png`,
+			];
+			const writes = state.mutations.length, keys = state.generatedKeys.length, uploads = state.uploads.length;
+			let releaseCreate;
+			state.waitMutation = new Promise((resolve) => { releaseCreate = resolve; });
+			await act(async () => {
+				for (let click = 0; click < 3; click++) document.querySelector('button[type=submit]').click();
+				Simulate.submit(document.querySelector('form'));
+			});
+			assert.equal(state.mutations.length, writes + 1);
+			const saved = forms.readProgramCreateEnvelope(trainer._id);
+			assert.equal(saved.status, 'unresolved');
+			assert.match(saved.createRequestId, uuidV4);
+			assert.deepEqual(saved.payload.programImages, expectedImages);
+			assert.deepEqual(state.mutations.at(-1).variables.input, { ...saved.payload, createRequestId: saved.createRequestId });
+			assert.equal(fallbackCalls, mode === 'native' ? 0 : 1);
+			assert.equal(state.generatedKeys.length, keys + (mode === 'native' ? 1 : 0));
+			pass(mode + ': persist one UUID-v4 envelope before exactly one mutation despite repeated native clicks/submit');
+			state.unknownMutation = true;
+			state.waitMutation = null;
+			await act(async () => releaseCreate());
+			assert.equal(document.querySelector('[role=alert]').textContent, resources.en.common['Trainer program form']['Uncertain create']);
+			await act(async () => Simulate.change(document.querySelector('#program-name'), { target: { value: 'Unsent changed draft' } }));
+			await act(async () => root.render(React.createElement(Component, { key: 'uuid-recovery-' + mode })));
+			assert.equal(state.mutations.length, writes + 1, 'remount must not replay a mutation');
+			browserCrypto.randomUUID = () => { throw new Error('Recovery must not generate a UUID'); };
+			browserCrypto.getRandomValues = () => { throw new Error('Recovery must not request entropy'); };
+			state.unknownMutation = false;
+			await act(async () => recoverCreate().click());
+			assert.equal(state.mutations.length, writes + 2);
+			assert.deepEqual(state.mutations.at(-1).variables.input, { ...saved.payload, createRequestId: saved.createRequestId });
+			assert.deepEqual(state.mutations.at(-1).variables.input.programImages, expectedImages);
+			assert.equal(forms.readProgramCreateEnvelope(trainer._id).status, 'confirmed');
+			assert.equal(state.uploads.length, uploads);
+			assert.equal(fallbackCalls, mode === 'native' ? 0 : 1);
+			assert.equal(state.generatedKeys.length, keys + (mode === 'native' ? 1 : 0));
+			browserCrypto.randomUUID = nativeUUID;
+			delete browserCrypto.getRandomValues;
+			pass(mode + ': explicit uncertain recovery after remount reuses UUID/original payload/ordered photos with no UUID generation or uploads');
+		}
+		for (const failure of ['missing-crypto', 'native-throws', 'fallback-throws']) {
+			if (newCreate()) await act(async () => newCreate().click());
+			await act(async () => root.render(React.createElement(Component, { key: 'uuid-failure-' + failure })));
+			await fillCreate();
+			const photos = [...document.querySelectorAll('.editor-photo img')].map((image) => image.src);
+			const writes = state.mutations.length;
+			const failUUID = () => { throw new Error('PRIVATE_UUID_FAILURE'); };
+			browserCrypto.randomUUID = failure === 'native-throws' ? failUUID : undefined;
+			if (failure === 'fallback-throws') browserCrypto.getRandomValues = failUUID;
+			else delete browserCrypto.getRandomValues;
+			const storageSet = dom.window.Storage.prototype.setItem;
+			let storageWrites = 0;
+			dom.window.Storage.prototype.setItem = function (...args) { storageWrites++; return storageSet.apply(this, args); };
+			try {
+				await act(async () => document.querySelector('button[type=submit]').click());
+			} finally {
+				dom.window.Storage.prototype.setItem = storageSet;
+			}
+			assert.equal(storageWrites, 0);
+			assert.equal(state.mutations.length, writes);
+			assert.equal(forms.readProgramCreateEnvelope(trainer._id), null);
+			assert.equal(newCreate(), undefined, 'UUID failure must not require a destructive storage restart');
+			assert.equal(document.querySelector('button[type=submit]').disabled, false);
+			assert.equal(document.querySelector('#program-name').value, 'Strength & Performance PT');
+			assert.equal(document.querySelector('#program-description').value, 'Strength coaching and technique practice.');
+			assert.deepEqual([...document.querySelectorAll('.editor-photo img')].map((image) => image.src), photos);
+			for (const locale of ['en', 'kr', 'ru']) {
+				await act(async () => {
+					await i18n.changeLanguage(locale);
+					root.render(React.createElement(Component, { key: 'uuid-failure-' + failure }));
+				});
+				assert.equal(document.querySelector('[role=alert]').textContent, resources[locale].common['Trainer program form']['Create UUID failed']);
+				assert.notEqual(document.querySelector('[role=alert]').textContent, resources[locale].common['Trainer program form']['Create storage failed']);
+			}
+			await act(async () => {
+				await i18n.changeLanguage('en');
+				root.render(React.createElement(Component, { key: 'uuid-failure-' + failure }));
+			});
+			browserCrypto.randomUUID = nativeUUID;
+			delete browserCrypto.getRandomValues;
+			assert.equal(state.mutations.length, writes, 'restoring UUID support must not automatically retry');
+			await act(async () => document.querySelector('button[type=submit]').click());
+			assert.equal(state.mutations.length, writes + 1);
+			pass(failure + ': localized UUID error preserves draft/photos, performs no storage/write, and requires explicit retry');
+		}
 
 		forms.storeProgramCreateEnvelope(envelope);
 		await act(async () => root.render(React.createElement(Component, { key: 'pending-create-account-change' })));

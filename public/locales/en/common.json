@@ -832,6 +832,7 @@
 		"Create payload conflict": "This request belongs to a different Program submission. It cannot be reused for changed data.",
 		"Create unavailable": "This create request was already used. The original Program is unavailable and will not be recreated.",
 		"Create storage failed": "Could not safely save the submission for recovery. Create is locked. Enable session storage, then explicitly start a new submission.",
+		"Create UUID failed": "Could not generate a secure submission ID. Your draft and uploaded photos are preserved. Please try again.",
 		"Conflict": "Program has changed. Refresh and review the latest data.",
 		"Contention": "Another operation overlapped your save. Your draft is preserved. Refresh and review before saving again.",
 		"Uncertain update": "We could not confirm whether your changes were saved. Your draft is preserved. Refresh and review the latest program before saving again.",

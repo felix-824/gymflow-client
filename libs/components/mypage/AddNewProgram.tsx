@@ -26,6 +26,7 @@ import { sweetConfirmAlert, sweetMixinSuccessAlert } from '../../sweetAlert';
 import {
 	findTrainerProgram,
 	ProgramCreateEnvelope,
+	createProgramRequestId,
 	readProgramCreateEnvelope,
 	storeProgramCreateEnvelope,
 	clearProgramCreateEnvelope,
@@ -229,12 +230,27 @@ const AddProgram = () => {
 			getAuthSessionId() === sessionIdentity && userVar()._id === user._id;
 		try {
 			if (!envelope) {
+				let createRequestId: string;
+				try {
+					createRequestId = createProgramRequestId();
+				} catch {
+					setFormError('Create UUID failed');
+					setValidationAttempt((attempt) => attempt + 1);
+					return;
+				}
 				envelope = {
-					ownerId: user._id, createRequestId: window.crypto.randomUUID(),
+					ownerId: user._id, createRequestId,
 					payload: programPayload(payload!), status: 'unresolved',
 				};
 				// Persist before dispatch. A storage failure must never dispatch an unrecoverable Create.
-				storeProgramCreateEnvelope(envelope);
+				try {
+					storeProgramCreateEnvelope(envelope);
+				} catch {
+					setCreateStorageError(true);
+					setFormError('Create storage failed');
+					setValidationAttempt((attempt) => attempt + 1);
+					return;
+				}
 				createEnvelopeRef.current = envelope;
 				setCreateEnvelope(envelope);
 			}
@@ -264,8 +280,7 @@ const AddProgram = () => {
 				setCreateTerminal(kind !== 'unknown');
 				setFormError(kind === 'access' ? 'Gym access' : kind === 'payload' ? 'Create payload conflict' : kind === 'unavailable' ? 'Create unavailable' : 'Uncertain create');
 			} else {
-				setCreateStorageError(true);
-				setFormError('Create storage failed');
+				setFormError('Could not save this program.');
 			}
 			setValidationAttempt((attempt) => attempt + 1);
 		} finally {
@@ -564,7 +579,7 @@ const AddProgram = () => {
 		'Program address cannot be changed while upcoming reservations exist.': 'Address locked',
 		'Program capacity cannot be reduced below occupied session seats.': 'Capacity locked',
 	};
-	const errorMessage = formError === 'Gym access' ? gymT('venue.accessError') : formError === 'Venue conflict' ? gymT('venue.conflict') : formError === 'Invalid Gym' ? gymT('venue.invalid') : ['Conflict', 'Contention', 'Uncertain update', 'Refresh failed', 'Unavailable', 'Updated', 'Created', 'Uncertain create', 'Create payload conflict', 'Create unavailable', 'Create storage failed'].includes(formError)
+	const errorMessage = formError === 'Gym access' ? gymT('venue.accessError') : formError === 'Venue conflict' ? gymT('venue.conflict') : formError === 'Invalid Gym' ? gymT('venue.invalid') : ['Conflict', 'Contention', 'Uncertain update', 'Refresh failed', 'Unavailable', 'Updated', 'Created', 'Uncertain create', 'Create payload conflict', 'Create unavailable', 'Create storage failed', 'Create UUID failed'].includes(formError)
 		? t('Trainer program form.' + formError)
 		: messageKeys[formError] ? t('Trainer program form.' + messageKeys[formError]) : formError;
 
