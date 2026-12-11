@@ -282,6 +282,9 @@ async function domChecks() {
 	pass('EN/KR/RU separate application namespaces have matching keys and real i18next resolution');
 	const mocks = {
 		'../../../apollo/store': store,
+		'../../follow-state': {
+			refreshFollowViewer: async () => assert.fail('Unexpected follow refresh in trainer application checks'),
+		},
 		'../../auth': {
 			getAuthSessionId: () => identity,
 			updateUserInfo: async () => {
@@ -563,6 +566,177 @@ async function domChecks() {
 		pass(
 			'same-tick submissions dispatch once with exact trimmed contract; backend PENDING receipt shows read-only state, keeps USER and hides internal IDs',
 		);
+		reset();
+		render();
+		await until(() => document.querySelector('form'));
+		fill();
+		flushSync(() => document.querySelector('button[type="submit"]').click());
+		await until(() => document.querySelector('.application-status-label')?.textContent === 'PENDING');
+		assert.equal(writes().length, 1);
+		pass('one normal native submit-button click sends exactly one mutation and shows PENDING');
+		for (locale of ['en', 'kr', 'ru']) {
+			for (const sameTick of [true, false]) {
+				reset();
+				render();
+				await until(() => document.querySelector('form'));
+				fill();
+				const form = document.querySelector('form');
+				const button = form.querySelector('button[type="submit"]');
+				const labels = resources[locale]['trainer-application'];
+				assert.equal(button.disabled, false);
+				holdQuery = true;
+				holdMutation = true;
+				flushSync(() => {
+					window.dispatchEvent(new window.Event('focus'));
+					if (sameTick) button.click();
+				});
+				await until(() => releaseQuery);
+				if (!sameTick) {
+					assert.equal(button.disabled, false, 'a background read must accept a native submit click');
+					flushSync(() => button.click());
+				}
+				assert.equal(button.disabled, true);
+				assert.equal(button.textContent, labels['Checking application']);
+				assert.equal(form.querySelector('[role="status"]').textContent, labels['Checking application']);
+				assert.equal(form.getAttribute('aria-busy'), 'true');
+				assert.equal(writes().length, 0);
+				assert.deepEqual(requests.map((request) => request.name), [
+					'GetMyTrainerApplication', 'GetMyTrainerApplication',
+				]);
+				releaseQuery();
+				await until(() => releaseMutation);
+				assert.equal(document.querySelector('form'), form);
+				assert.equal(button.disabled, true);
+				assert.equal(button.textContent, labels.Submitting);
+				assert.equal(form.getAttribute('aria-busy'), 'true');
+				assert.equal(field('bio').value, ' Philosophy ');
+				assert.equal(writes().length, 1);
+				releaseMutation();
+				await until(() => document.querySelector('.application-status-label')?.textContent === labels['Status PENDING']);
+				assert.equal(writes().length, 1);
+				assert.deepEqual(writes()[0].variables.input, {
+					fullName: 'Alex Trainer', categories: ['YOGA'],
+					experienceSummary: 'Experience', bio: 'Philosophy',
+				});
+				assert.equal(document.querySelector('form'), null);
+				pass(locale + ': ' + (sameTick ? 'same-tick click' : 'held refetch') +
+					' retains one native submit click, shows checking feedback and sends exactly one PENDING application');
+			}
+		}
+		locale = 'en';
+		const waitForSubmitRead = async (rejected = false) => {
+			reset();
+			if (rejected) latest = receipt('REJECTED');
+			render();
+			if (rejected) {
+				await until(() => document.querySelector('.application-status-label'));
+				flushSync(() => [...document.querySelectorAll('button')].find((button) => button.textContent === 'Apply again').click());
+			} else {
+				await until(() => document.querySelector('form'));
+				fill();
+			}
+			holdQuery = true;
+			flushSync(() => window.dispatchEvent(new window.Event('focus')));
+			await until(() => releaseQuery);
+			const button = document.querySelector('button[type="submit"]');
+			assert.equal(button.disabled, false);
+			flushSync(() => button.click());
+			assert.equal(button.disabled, true);
+			assert.equal(writes().length, 0);
+			return releaseQuery;
+		};
+		let finishRead = await waitForSubmitRead();
+		holdMutation = true;
+		flushSync(() => {
+			for (let i = 0; i < 5; i++) {
+				document.querySelector('button[type="submit"]').click();
+				document.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+				window.dispatchEvent(new window.Event('focus'));
+				document.dispatchEvent(new window.Event('visibilitychange'));
+			}
+		});
+		input('bio', ' Updated while waiting ');
+		assert.equal(requests.length, 2);
+		finishRead();
+		await until(() => releaseMutation);
+		assert.equal(writes().length, 1);
+		assert.equal(writes()[0].variables.input.bio, 'Updated while waiting');
+		flushSync(() => window.dispatchEvent(new window.Event('focus')));
+		assert.equal(requests.length, 3);
+		releaseMutation();
+		await until(() => document.querySelector('.application-status-label')?.textContent === 'PENDING');
+		assert.equal(writes().length, 1);
+		pass('repeated native clicks, submit events, rerenders, focus and visibility share one read/intent/write and use the latest draft');
+		for (const status of ['PENDING', 'APPROVED', 'REJECTED', 'wrong-owner', 'malformed', 'read-error']) {
+			finishRead = await waitForSubmitRead();
+			if (status === 'read-error') queryFailure = true;
+			else if (status === 'malformed') latest = {};
+			else if (status === 'wrong-owner') latest = { ...receipt('REJECTED'), memberId: 'c'.repeat(24) };
+			else latest = receipt(status);
+			holdQuery = false;
+			finishRead();
+			await until(() => document.querySelector('.application-status-label, [role="alert"]'));
+			assert.equal(writes().length, 0);
+			pass('queued intent is discarded when application read returns ' + status);
+		}
+		for (const invalid of ['session', 'account', 'status', 'role', 'ready', 'auth-error', 'unmount']) {
+			finishRead = await waitForSubmitRead();
+			holdQuery = false;
+			flushSync(() => {
+				if (invalid === 'session') identity = 'changed-without-a-react-render';
+				if (invalid === 'account') store.userVar({ ...user, _id: 'c'.repeat(24) });
+				if (invalid === 'status') store.userVar({ ...user, memberStatus: 'BLOCK' });
+				if (invalid === 'role') store.userVar({ ...user, memberType: 'TRAINER' });
+				if (invalid === 'ready') store.authReadyVar(false);
+				if (invalid === 'auth-error') store.authErrorVar('Session unavailable');
+				if (invalid === 'unmount') root.render(null);
+			});
+			finishRead();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			assert.equal(writes().length, 0);
+			pass('queued intent cannot write after invalidation: ' + invalid);
+		}
+		finishRead = await waitForSubmitRead();
+		input('bio', '   ');
+		finishRead();
+		await until(() => document.querySelector('#application-bio-error'));
+		assert.equal(writes().length, 0);
+		assert.equal(document.activeElement, field('bio'));
+		input('bio', 'Valid again');
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(writes().length, 0, 'correcting validation must not replay the consumed intent');
+		pass('latest draft is revalidated after waiting; invalid intent is consumed and shows field feedback');
+		finishRead = await waitForSubmitRead();
+		mutationFailure = 'Submission rejected';
+		holdQuery = false;
+		finishRead();
+		await until(() => document.querySelector('#application-error'));
+		assert.equal(writes().length, 1);
+		flushSync(() => window.dispatchEvent(new window.Event('focus')));
+		await until(() => !document.querySelector('button[type="submit"]').disabled);
+		assert.equal(writes().length, 1);
+		pass('queued mutation failure reconciles on a later read without automatically replaying the write');
+		finishRead = await waitForSubmitRead(true);
+		const rejectedId = latest._id;
+		finishRead();
+		await until(() => document.querySelector('.application-status-label')?.textContent === 'PENDING');
+		assert.equal(writes().length, 1);
+		assert.equal(writes()[0].variables.input.previousApplicationId, rejectedId);
+		pass('one rejected-reapplication click waits for its read and preserves the predecessor in one successful mutation');
+		finishRead = await waitForSubmitRead(true);
+		latest = { ...receipt('REJECTED'), _id: 'd'.repeat(24) };
+		finishRead();
+		await until(() => document.querySelector('.application-status-label')?.textContent === 'REJECTED');
+		assert.equal(writes().length, 0);
+		pass('changed rejected predecessor cancels the queued reapplication');
+		reset();
+		render();
+		await until(() => document.querySelector('form'));
+		fill();
+		flushSync(() => window.dispatchEvent(new window.Event('focus')));
+		await until(() => requests.length === 2 && !document.querySelector('form').getAttribute('aria-busy').includes('true'));
+		assert.equal(writes().length, 0);
+		pass('background read without explicit submit intent never sends a mutation');
 		for (const status of ['PENDING', 'APPROVED', 'REJECTED']) {
 			reset();
 			latest = receipt(status);

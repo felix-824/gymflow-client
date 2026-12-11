@@ -19,6 +19,7 @@
 	"Bio error": "앞뒤 공백을 제외하고 코칭 철학을 1–2000자로 입력하세요.",
 	"Submit application": "지원서 제출",
 	"Submitting": "제출 중…",
+	"Checking application": "지원서 상태를 확인하는 중…",
 	"Back to profile": "프로필로 돌아가기",
 	"Review note": "지원서 검토 후 트레이너 권한이 활성화됩니다. 지원서를 제출해도 계정이 자동으로 트레이너 계정으로 변경되지는 않습니다.",
 	"Panel title": "GymFlow에서 코칭 활동을 시작하세요",

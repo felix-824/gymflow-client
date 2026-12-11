@@ -46,6 +46,7 @@ function ApplicationLifecycle({
 	const mounted = useRef(true);
 	const writeLock = useRef(false);
 	const readLock = useRef(false);
+	const pendingRead = useRef<Promise<Application | null> | null>(null);
 	const roleLock = useRef(false);
 	const reconciledApplication = useRef('');
 	const nameInput = useRef<HTMLInputElement>(null);
@@ -64,6 +65,10 @@ function ApplicationLifecycle({
 	const [roleState, setRoleState] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
 	const [needsRecheck, setNeedsRecheck] = useState(false);
 	const [submitting, setSubmitting] = useState(false);
+	const [reading, setReading] = useState(false);
+	const [waitingToSubmit, setWaitingToSubmit] = useState(false);
+	const submissionState = useRef({ draft, previousApplicationId, needsRecheck });
+	submissionState.current = { draft, previousApplicationId, needsRecheck };
 	const activeAccount = useCallback(
 		() =>
 			mounted.current &&
@@ -109,19 +114,25 @@ function ApplicationLifecycle({
 	}, []);
 	const editingRejected =
 		application?.status === TrainerApplicationStatus.REJECTED && application._id === previousApplicationId;
-	const checked = !query.loading && !query.error && !invalidRead && (application === null || editingRejected);
+	const eligibleApplication = application === null || editingRejected;
+	const checked = !query.loading && !query.error && !invalidRead && eligibleApplication;
+	const checking = reading || query.loading || waitingToSubmit;
 	const { refetch, startPolling, stopPolling } = query;
 	const queryLoading = useRef(query.loading);
 	queryLoading.current = query.loading;
 	const retryQuery = useCallback(async () => {
 		if (writeLock.current || readLock.current || queryLoading.current || !activeAccount()) return;
 		readLock.current = true;
+		setReading(true);
 		try {
-			await refetch();
+			pendingRead.current = refetch().then(({ data }) => data.getMyTrainerApplication);
+			await pendingRead.current;
 		} catch {
 			/* The query error renders a read-only retry state. */
 		} finally {
+			pendingRead.current = null;
 			readLock.current = false;
+			if (mounted.current) setReading(false);
 		}
 	}, [activeAccount, refetch]);
 	useEffect(() => {
@@ -189,39 +200,64 @@ function ApplicationLifecycle({
 	};
 	const submitHandler = async (event: FormEvent<HTMLFormElement>) => {
 		event.preventDefault();
+		const form = event.currentTarget;
+		const read = pendingRead.current;
 		if (
 			writeLock.current ||
-			readLock.current ||
 			submitting ||
 			!activeAccount() ||
 			userVar().memberType !== 'USER' ||
-			!checked ||
+			(!checked && !read) ||
 			needsRecheck
 		)
 			return;
-		const validation = trainerApplicationErrors(draft);
-		setErrors(validation);
-		setError('');
-		if (Object.keys(validation).length) {
-			const field = Object.keys(validation)[0];
-			event.currentTarget.querySelector<HTMLElement>(`[name="${field}"]`)?.focus();
-			return;
-		}
+		// Reserve this explicit intent before waiting so repeated submits cannot queue writes.
 		writeLock.current = true;
-		setSubmitting(true);
 		try {
+			let currentApplication = application;
+			if (read) {
+				setWaitingToSubmit(true);
+				try {
+					currentApplication = await read;
+				} catch {
+					return; // A failed read needs an explicit retry, never a write.
+				}
+			}
+			const current = submissionState.current;
+			if (
+				!activeAccount() ||
+				userVar().memberType !== 'USER' ||
+				current.needsRecheck ||
+				(currentApplication !== null &&
+					(!currentApplication?._id ||
+						currentApplication.memberId !== ownerId ||
+						currentApplication.status !== TrainerApplicationStatus.REJECTED ||
+						currentApplication._id !== current.previousApplicationId))
+			)
+				return;
+			const validation = trainerApplicationErrors(current.draft);
+			setErrors(validation);
+			setError('');
+			if (Object.keys(validation).length) {
+				const field = Object.keys(validation)[0];
+				form.querySelector<HTMLElement>(`[name="${field}"]`)?.focus();
+				return;
+			}
+			setSubmitting(true);
 			const result = await submitApplication({
-				variables: { input: trainerApplicationPayload(draft, previousApplicationId) },
+				variables: {
+					input: trainerApplicationPayload(current.draft, currentApplication?._id),
+				},
 			});
 			if (!activeAccount()) return;
-			const application = result.data?.submitTrainerApplication;
+			const submittedApplication = result.data?.submitTrainerApplication;
 			if (
-				!application?._id ||
-				application.memberId !== ownerId ||
-				application.status !== TrainerApplicationStatus.PENDING
+				!submittedApplication?._id ||
+				submittedApplication.memberId !== ownerId ||
+				submittedApplication.status !== TrainerApplicationStatus.PENDING
 			)
 				throw new Error(t('Submission error'));
-			setApplication(application);
+			setApplication(submittedApplication);
 			setPreviousApplicationId(undefined);
 		} catch {
 			if (!activeAccount()) return;
@@ -230,7 +266,10 @@ function ApplicationLifecycle({
 			setNeedsRecheck(true);
 		} finally {
 			writeLock.current = false;
-			if (mounted.current) setSubmitting(false);
+			if (mounted.current) {
+				setSubmitting(false);
+				setWaitingToSubmit(false);
+			}
 		}
 	};
 	const changeText = (name: 'fullName' | 'experienceSummary' | 'bio', value: string) => {
@@ -320,7 +359,7 @@ function ApplicationLifecycle({
 					<form
 						onSubmit={submitHandler}
 						noValidate
-						aria-busy={submitting}
+						aria-busy={submitting || checking}
 						aria-describedby={error ? 'application-error' : undefined}
 					>
 						<div className="application-field">
@@ -397,13 +436,18 @@ function ApplicationLifecycle({
 							<Button
 								type="submit"
 								variant="contained"
-								disabled={submitting || needsRecheck || !checked}
-								endIcon={submitting ? <CircularProgress size={18} color="inherit" /> : <ArrowForwardRoundedIcon />}
+								disabled={
+									submitting || waitingToSubmit || needsRecheck || Boolean(query.error) || invalidRead || !eligibleApplication
+								}
+								endIcon={submitting || checking ? <CircularProgress size={18} color="inherit" /> : <ArrowForwardRoundedIcon />}
 							>
-								{t(submitting ? 'Submitting' : 'Submit application')}
+								{t(submitting ? 'Submitting' : checking ? 'Checking application' : 'Submit application')}
 							</Button>
 							<Link href={profileRoute}>{t('Back to profile')}</Link>
 						</div>
+						<p className="application-field-hint" role="status">
+							{checking ? t('Checking application') : ''}
+						</p>
 					</form>
 				)}
 			</section>
